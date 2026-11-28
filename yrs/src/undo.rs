@@ -657,17 +657,21 @@ where
         let deleted: Vec<_> = item.insertions.blocks().collect(&txn);
         for slice in deleted {
             if let BlockSlice::Item(slice) = slice {
-                let mut item = txn.store.materialize(slice);
-                if item.redone.is_some() {
-                    let slice = match txn.store_mut().follow_redone(item.id()) {
-                        Some(slice) => slice,
+                let original_id = slice.id();
+                let mut consumed = 0;
+                while consumed < slice.len() {
+                    let id = crate::ID::new(original_id.client, original_id.clock + consumed);
+                    let mut mapped = match txn.store_mut().follow_redone(&id) {
+                        Some(mapped) => mapped,
                         None => return false,
                     };
-                    item = txn.store.materialize(slice);
-                }
-
-                if !item.is_deleted() && scope.iter().any(|b| b.is_parent_of(Some(item))) {
-                    to_delete.push(item);
+                    let count = mapped.len().min(slice.len() - consumed);
+                    if mapped.len() > count { mapped.trim_end(mapped.len() - count); }
+                    let item = txn.store.materialize(mapped);
+                    if !item.is_deleted() && scope.iter().any(|b| b.is_parent_of(Some(item))) {
+                        to_delete.push(item);
+                    }
+                    consumed += count;
                 }
             }
         }
@@ -2357,5 +2361,52 @@ mod test {
 
         let offset = pos.get_offset(&doc.transact()).unwrap();
         assert_eq!(offset.index, 5, "Yjs resolves the same position to 5");
+    }
+}
+
+#[cfg(test)]
+mod undo_proposal_regression {
+    use crate as yrs;
+    use yrs::{Doc, GetString, ReadTxn, Text, Transact, UndoManager, Update};
+    use yrs::updates::decoder::Decode;
+    
+    #[test]
+    fn undo_prefix_does_not_delete_a_recreated_neighbour() {
+        for seed_client in [1, 90] {
+            for redo_replacement in [false, true] {
+                let seed = Doc::with_client_id(seed_client);
+                seed.get_or_insert_text("text").insert(&mut seed.transact_mut(), 0, "abc");
+                let doc = Doc::with_client_id(1);
+                doc.transact_mut().apply_update(Update::decode_v1(
+                    &seed.transact().encode_state_as_update_v1(&Default::default())
+                ).unwrap()).unwrap();
+                let text = doc.get_or_insert_text("text");
+                let mut undo: UndoManager = UndoManager::new();
+                undo.expand_scope(&doc, &text);
+                undo.include_origin("local");
+                text.insert(&mut doc.transact_mut_with("local"), 0, "## ");
+                undo.reset();
+                text.remove_range(&mut doc.transact_mut_with("local"), 3, 1);
+                undo.reset();
+                assert!(undo.undo_blocking());
+                assert_eq!(text.get_string(&doc.transact()), "## abc");
+                {
+                    let mut txn = doc.transact_mut_with("local");
+                    let len = text.len(&txn);
+                    text.remove_range(&mut txn, 0, len);
+                    text.insert(&mut txn, 0, "*");
+                }
+                undo.reset();
+                assert!(undo.undo_blocking());
+                assert_eq!(text.get_string(&doc.transact()), "## abc");
+                if redo_replacement {
+                    assert!(undo.redo_blocking());
+                    assert_eq!(text.get_string(&doc.transact()), "*");
+                    assert!(undo.undo_blocking());
+                }
+                assert!(undo.undo_blocking());
+                assert_eq!(text.get_string(&doc.transact()), "abc");
+            }
+        }
     }
 }
