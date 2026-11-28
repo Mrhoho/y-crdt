@@ -970,7 +970,9 @@ fn insert_attributes(
 ) -> Attrs {
     let mut negated_attrs = HashMap::with_capacity(attrs.len());
     let mut store = txn.store_mut();
-    for (k, v) in attrs {
+    let mut ordered: Vec<_> = attrs.into_iter().collect();
+    ordered.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    for (k, v) in ordered {
         let current_value = pos
             .current_attrs
             .as_ref()
@@ -1027,7 +1029,9 @@ fn insert_negated_attributes(
     }
 
     let mut store = txn.store_mut();
-    for (k, v) in attrs {
+    let mut ordered: Vec<_> = attrs.into_iter().collect();
+    ordered.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    for (k, v) in ordered {
         let client_id = store.client_id;
         let parent = this.into();
         let item = Item::new(
@@ -3060,5 +3064,51 @@ mod test {
         }
         exchange_updates(&[&d1, &d2]);
         assert_eq!(t2.get_string(&d2.transact()), "\u{FFFD}XYa");
+    }
+}
+
+#[cfg(test)]
+mod determinism_proposal_regression {
+    use crate as yrs;
+    use yrs::{Any, Doc, ReadTxn, Text, Transact};
+    use yrs::types::Attrs;
+    
+    #[test]
+    fn rich_text_writes_replay_identically() {
+        fn run() -> (yrs::StateVector, Vec<u8>) {
+            let doc = Doc::with_client_id(1);
+            let text = doc.get_or_insert_text("text");
+            for _ in 0..8 {
+                let mut txn = doc.transact_mut();
+                let attrs: Attrs = vec![("bold", true), ("italic", true), ("code", true)]
+                    .into_iter().map(|(k, v)| (k.into(), Any::Bool(v))).collect();
+                text.insert_with_attributes(&mut txn, 0, "a", attrs);
+                text.insert_with_attributes(&mut txn, 1, "b", Attrs::new());
+                text.format(&mut txn, 0, 2, vec![("bold".into(), Any::Null),
+                    ("italic".into(), Any::Bool(true))].into_iter().collect());
+            }
+            let txn = doc.transact();
+            (txn.state_vector(), txn.encode_state_as_update_v1(&Default::default()))
+        }
+        let expected = run();
+        // Each Attrs has a fresh RandomState, exercising both insertion and restoration order.
+        for _ in 0..64 { assert_eq!(run(), expected); }
+    }
+    
+    #[test]
+    fn undo_reinsertion_replays_identically() {
+        fn run() -> Vec<u8> {
+            let doc = Doc::with_client_id(1);
+            let text = doc.get_or_insert_text("text");
+            for i in 0..8 { text.insert_embed(&mut doc.transact_mut(), i, Any::from(i as i64)); }
+            let mut undo = yrs::UndoManager::new();
+            undo.expand_scope(&doc, &text);
+            text.remove_range(&mut doc.transact_mut(), 0, 8);
+            assert!(undo.undo_blocking());
+            let bytes = doc.transact().encode_state_as_update_v1(&Default::default());
+            bytes
+        }
+        let expected = run();
+        for _ in 0..64 { assert_eq!(run(), expected); }
     }
 }

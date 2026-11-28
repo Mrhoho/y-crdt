@@ -685,7 +685,9 @@ where
             }
         }
 
-        for &ptr in to_redo.iter() {
+        let mut redo_order: Vec<_> = to_redo.iter().copied().collect();
+        redo_order.sort_unstable_by_key(|p| (p.id().client, p.id().clock));
+        for ptr in redo_order {
             let mut ptr = ptr;
             change_performed |= ptr
                 .redo(&mut txn, &to_redo, &item.insertions, stack, other)
