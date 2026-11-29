@@ -21,10 +21,12 @@ pub struct ExactRun {
 }
 
 /// Counts allocations performed by this call, before commit's ordinary string
-/// squashing. Boundary formats are the first transition from the old gap state
-/// and the final transition back to it. Each affected key occurs at most twice
-/// in those transitions, independent of the number of runs. Interior formats
-/// emit only differences between successive runs, retaining shared attributes.
+/// squashing. For each affected key, its first emitted transition (even if the
+/// first affected run is in the middle of the bulk) and its final gap-restoring
+/// transition are boundary allocations. Everything else is interior. Thus at
+/// most two allocations per affected key are boundary, independent of run count.
+/// This is an allocation partition, not a claim that PerRun could reuse every
+/// such boundary. All allocations are counted exactly once.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BulkInsertWork {
     pub position_walks: u64,
@@ -72,22 +74,29 @@ where
         return Ok(BulkInsertWork::default());
     }
     let mut pos = find_position(branch, txn, index).expect("validated position");
+    // Match ordinary text insertion's gap association before allocating the
+    // first item. Deleted items carry no current attributes. Never advance over
+    // a live format, and never advance over an old item after the chain starts.
+    while pos.right.as_ref().is_some_and(|item| item.is_deleted()) {
+        pos.forward();
+    }
     let original = pos.current_attrs.as_deref().cloned().unwrap_or_default();
     let mut work = BulkInsertWork {
         position_walks: 1,
         ..Default::default()
     };
     let mut boundary_keys = BTreeSet::new();
-    for (i, mut run) in runs.enumerate() {
+    for mut run in runs {
         // Keep the cursor fixed before the original right neighbour throughout
         // the call. insert_attributes only emits differences in sorted order.
         pos.unset_missing(&mut run.attributes);
         let changed = insert_attributes(branch, txn, &mut pos, run.attributes);
-        if i == 0 {
-            work.boundary_format_items += changed.len() as u64;
-            boundary_keys.extend(changed.into_keys());
-        } else {
-            work.interior_format_items += changed.len() as u64;
+        for key in changed.into_keys() {
+            if boundary_keys.insert(key) {
+                work.boundary_format_items += 1;
+            } else {
+                work.interior_format_items += 1;
+            }
         }
         let item = match run.content {
             ExactContent::Text(text) => {

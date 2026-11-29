@@ -172,6 +172,11 @@ pub trait Text: AsRef<Branch> + Sized {
     /// boundary. Its own closing items restore the attribute state at the gap.
     /// See [ExactRun] and [BulkInsertWork] for the supported content and costs.
     ///
+    /// As with all format items, later format operations or automatic remote
+    /// formatting cleanup can remove these boundaries. Applications retaining
+    /// closed boundaries across remote transactions use
+    /// `Options::cleanup_formatting = false` on every replica.
+    ///
     /// `index` uses the document's offset kind and must be a Unicode scalar
     /// boundary, as for `insert_with_attributes`. An out-of-range index returns
     /// an error before changing the document. Empty text runs have no effect.

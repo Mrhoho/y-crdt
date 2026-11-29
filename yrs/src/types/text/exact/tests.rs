@@ -159,8 +159,8 @@ fn shares_formats_and_counts_only_changed_keys() {
         BulkInsertWork {
             position_walks: 1,
             content_items: 3,
-            interior_format_items: 2,
-            boundary_format_items: 4,
+            interior_format_items: 1,
+            boundary_format_items: 5,
             boundary_keys: 3
         }
     );
@@ -292,4 +292,240 @@ fn closed_chain_is_one_undo_step() {
     assert!(undo.redo_blocking());
     assert!(!undo.can_redo());
     assert_eq!(t.diff(&d.transact(), YChange::identity), after);
+}
+
+/// Counts encoded item fields directly. There is no hidden wire envelope: every
+/// byte is content, origins, or the ordinary info/parent fields. Boundary work is
+/// counted by the primitive and bounded independently of the number of runs.
+#[test]
+fn random_shared_formats_have_no_per_run_item_tax() {
+    use crate::updates::encoder::{Encoder, EncoderV1};
+    fn next(s: &mut u64) -> u64 {
+        *s ^= *s << 13;
+        *s ^= *s >> 7;
+        *s ^= *s << 17;
+        *s
+    }
+    fn items(t: &TextRef) -> (u64, usize, usize, usize) {
+        let (mut n, mut all, mut content, mut ids) = (0, 0, 0, 0);
+        let mut ptr = t.0.start;
+        while let Some(p) = ptr {
+            if p.id.client.get() == 7 {
+                assert!(!p.is_deleted());
+                n += 1;
+                let mut e = EncoderV1::new();
+                p.encode(&mut e);
+                all += e.to_vec().len();
+                let mut e = EncoderV1::new();
+                p.content.encode(&mut e);
+                content += e.to_vec().len();
+                let mut e = EncoderV1::new();
+                if let Some(id) = p.origin {
+                    e.write_left_id(&id);
+                }
+                if let Some(id) = p.right_origin {
+                    e.write_right_id(&id);
+                }
+                ids += e.to_vec().len();
+            }
+            ptr = p.right;
+        }
+        (n, all, content, ids)
+    }
+    for seed in 1..=300 {
+        let mut random = seed;
+        let base = super::tests::seed(&[run("a", &[]), run("b", &["bold", "italic"])]);
+        let (old, o) = load(&base, 7);
+        let (new, n) = load(&base, 7);
+        let runs: Vec<_> = (0..24)
+            .map(|_| {
+                let bits = next(&mut random);
+                let keys: Vec<_> = ["bold", "italic", "code", "link"]
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .filter(|(i, _)| bits & (1 << i) != 0)
+                    .map(|(_, k)| k)
+                    .collect();
+                run("x", &keys)
+            })
+            .collect();
+        {
+            let mut txn = old.transact_mut();
+            for (i, r) in runs.iter().enumerate() {
+                o.insert_with_attributes(&mut txn, 1 + i as u32, "x", r.attributes.clone());
+            }
+        }
+        let work = {
+            let mut txn = new.transact_mut();
+            let w = n.insert_runs_exact(&mut txn, 1, runs).unwrap();
+            assert!(txn.delete_set().is_empty());
+            w
+        };
+        let a = items(&o);
+        let b = items(&n);
+        assert!(
+            b.0 <= a.0 + work.boundary_format_items,
+            "seed {}: {:?} {:?} {:?}",
+            seed,
+            a,
+            b,
+            work
+        );
+        assert!(work.boundary_format_items <= 2 * work.boundary_keys);
+        // Every item in this fixture inherits a parent via an origin: one info
+        // byte per item, then exactly its origins and content, no other bytes.
+        assert_eq!(a.1, a.0 as usize + a.2 + a.3);
+        assert_eq!(b.1, b.0 as usize + b.2 + b.3);
+        // Optional right origins occupy existing Item fields, not heap nodes.
+        assert!(b.3 <= b.0 as usize * 30); // two IDs, each at most u64+u32 varints
+    }
+}
+
+#[test]
+fn deleted_plain_gap_keeps_before_anchor_before_later_insertion() {
+    use crate::{Assoc, IndexedSequence};
+    let (d, t) = doc(7);
+    t.insert(&mut d.transact_mut(), 0, "abCD");
+    let a = t
+        .sticky_index(&mut d.transact_mut(), 2, Assoc::Before)
+        .unwrap();
+    t.remove_range(&mut d.transact_mut(), 0, 2);
+    t.insert_runs_exact(&mut d.transact_mut(), 0, [run("xy", &[])])
+        .unwrap();
+    assert_eq!(a.get_offset(&d.transact()).unwrap().index, 0);
+}
+
+/// PerRun writes x, then crosses ORIGINAL bold/italic on-formats to write y:
+/// a x ORIGINAL_B+ ORIGINAL_I+ y b. Closed insertion must instead write
+/// a x OWN_B+ OWN_I+ y OWN_B- OWN_I- ORIGINAL_B+ ORIGINAL_I+ b.
+/// Four extra items protect two keys; neither original boundary is consumed.
+#[test]
+fn plain_then_marked_bulk_pays_two_boundary_items_per_original_key() {
+    let base = seed(&[run("a", &[]), run("b", &["bold", "italic"])]);
+    let (old, o) = load(&base, 7);
+    let (new, n) = load(&base, 7);
+    {
+        let mut txn = old.transact_mut();
+        o.insert_with_attributes(&mut txn, 1, "x", Attrs::new());
+        o.insert_with_attributes(&mut txn, 2, "y", attrs(&["bold", "italic"]));
+    }
+    let work = n
+        .insert_runs_exact(
+            &mut new.transact_mut(),
+            1,
+            [run("x", &[]), run("y", &["bold", "italic"])],
+        )
+        .unwrap();
+    let count = |t: &TextRef| {
+        let mut p = t.0.start;
+        let mut n = 0;
+        while let Some(i) = p {
+            n += u64::from(i.id.client.get() == 7);
+            p = i.right;
+        }
+        n
+    };
+    assert_eq!(count(&o), 2);
+    assert_eq!(count(&n), 6);
+    assert_eq!(work.boundary_format_items, 4);
+    assert_eq!(work.boundary_keys, 2);
+    assert_eq!(work.interior_format_items, 0);
+}
+
+#[test]
+fn plain_context_random_shapes_have_no_boundary_allowance() {
+    fn next(s: &mut u64) -> u64 {
+        *s ^= *s << 13;
+        *s ^= *s >> 7;
+        *s ^= *s << 17;
+        *s
+    }
+    let count = |t: &TextRef| {
+        let mut p = t.0.start;
+        let mut n = 0;
+        while let Some(i) = p {
+            n += u64::from(i.id.client.get() == 7);
+            p = i.right;
+        }
+        n
+    };
+    for seed in 1..=300 {
+        let base = super::tests::seed(&[run("ab", &[])]);
+        let (old, o) = load(&base, 7);
+        let (new, n) = load(&base, 7);
+        let mut random = seed;
+        let mut runs = Vec::new();
+        for _ in 0..12 {
+            let bits = next(&mut random);
+            let keys: Vec<_> = ["bold", "italic", "code", "link"]
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|(i, _)| bits & (1 << i) != 0)
+                .map(|(_, k)| k)
+                .collect();
+            let r = run("x", &keys);
+            // Compare the SAME normalized runs, avoiding the separate win from
+            // joining adjacent equal-attribute input text before native calls.
+            if runs
+                .last()
+                .is_some_and(|last: &ExactRun| last.attributes == r.attributes)
+            {
+                continue;
+            }
+            runs.push(r);
+        }
+        {
+            let mut txn = old.transact_mut();
+            for (i, r) in runs.iter().enumerate() {
+                o.insert_with_attributes(&mut txn, 1 + i as u32, "x", r.attributes.clone());
+            }
+        }
+        n.insert_runs_exact(&mut new.transact_mut(), 1, runs.clone())
+            .unwrap();
+        assert!(
+            count(&n) <= count(&o),
+            "seed {}: old={} new={}",
+            seed,
+            count(&o),
+            count(&n)
+        );
+    }
+}
+
+/// PerRun does not always keep shared formats open: for overlapping sets it
+/// emits redundant negations/restorations around the second run. A closed cursor
+/// need not reproduce that tax. Both paths have exactly the same visible marks.
+#[test]
+fn shared_code_overlapping_sets_reduce_twelve_items_to_eight() {
+    let base = seed(&[run("ab", &[])]);
+    let (old, o) = load(&base, 7);
+    let (new, n) = load(&base, 7);
+    {
+        let mut txn = old.transact_mut();
+        o.insert_with_attributes(&mut txn, 1, "x", attrs(&["code", "italic", "link"]));
+        o.insert_with_attributes(&mut txn, 2, "y", attrs(&["code"]));
+    }
+    n.insert_runs_exact(
+        &mut new.transact_mut(),
+        1,
+        [run("x", &["code", "italic", "link"]), run("y", &["code"])],
+    )
+    .unwrap();
+    let count = |t: &TextRef| {
+        let mut p = t.0.start;
+        let mut n = 0;
+        while let Some(i) = p {
+            n += u64::from(i.id.client.get() == 7);
+            p = i.right;
+        }
+        n
+    };
+    assert_eq!(count(&o), 12);
+    assert_eq!(count(&n), 8);
+    assert_eq!(
+        o.diff(&old.transact(), YChange::identity),
+        n.diff(&new.transact(), YChange::identity)
+    );
 }
