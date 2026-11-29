@@ -529,3 +529,26 @@ fn shared_code_overlapping_sets_reduce_twelve_items_to_eight() {
         n.diff(&new.transact(), YChange::identity)
     );
 }
+
+/// Equal item counts must not retain a second Arc allocation for each closing
+/// key. The cursor reuses the emitted key after forward() updates attributes.
+#[test]
+fn closing_format_shares_its_opening_key_allocation() {
+    let (d, t) = doc(7);
+    t.insert_runs_exact(
+        &mut d.transact_mut(),
+        0,
+        [run("x", &["bold"]), run("y", &[])],
+    )
+    .unwrap();
+    let mut keys = Vec::new();
+    let mut ptr = t.0.start;
+    while let Some(item) = ptr {
+        if let ItemContent::Format(key, _) = &item.content {
+            keys.push(key.clone());
+        }
+        ptr = item.right;
+    }
+    assert_eq!(keys.len(), 2);
+    assert!(std::sync::Arc::ptr_eq(&keys[0], &keys[1]));
+}

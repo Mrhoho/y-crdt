@@ -92,6 +92,14 @@ where
         pos.unset_missing(&mut run.attributes);
         let changed = insert_attributes(branch, txn, &mut pos, run.attributes);
         for key in changed.into_keys() {
+            // forward() tracks attributes by &str and allocates a fresh key.
+            // Retain the emitted item's Arc instead, so a later closing format
+            // shares its opening key just as scalar insert's negated map does.
+            if let Some(attrs) = pos.current_attrs.as_mut() {
+                if let Some(value) = attrs.remove(&key) {
+                    attrs.insert(key.clone(), value);
+                }
+            }
             if boundary_keys.insert(key) {
                 work.boundary_format_items += 1;
             } else {
