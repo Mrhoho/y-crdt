@@ -12,6 +12,9 @@ use std::convert::{TryFrom, TryInto};
 use std::fmt::Formatter;
 use std::ops::{Deref, DerefMut};
 
+mod exact;
+pub use exact::{BulkInsertError, BulkInsertWork, ExactContent, ExactRun};
+
 /// A shared data type used for collaborative text editing. It enables multiple users to add and
 /// remove chunks of text in efficient manner. This type is internally represented as a mutable
 /// double-linked list of text chunks - an optimization occurs during [Transaction::commit], which
@@ -159,6 +162,29 @@ pub trait Text: AsRef<Branch> + Sized {
     /// Returns a number of characters visible in a current text data structure.
     fn len<T: ReadTxn>(&self, _txn: &T) -> u32 {
         self.as_ref().content_len
+    }
+
+    /// Inserts flat runs with exact attributes using one positioned walk.
+    ///
+    /// Missing or null attributes are off. Adjacent runs share unchanged formats;
+    /// all allocated format keys are ordered. This operation never advances over
+    /// an existing right-hand format, deletes an old item, or reuses an old
+    /// boundary. Its own closing items restore the attribute state at the gap.
+    /// See [ExactRun] and [BulkInsertWork] for the supported content and costs.
+    ///
+    /// `index` uses the document's offset kind and must be a Unicode scalar
+    /// boundary, as for `insert_with_attributes`. An out-of-range index returns
+    /// an error before changing the document. Empty text runs have no effect.
+    fn insert_runs_exact<I>(
+        &self,
+        txn: &mut TransactionMut,
+        index: u32,
+        runs: I,
+    ) -> Result<BulkInsertWork, BulkInsertError>
+    where
+        I: IntoIterator<Item = ExactRun>,
+    {
+        exact::insert_runs(BranchPtr::from(self.as_ref()), txn, index, runs)
     }
 
     /// Inserts a `chunk` of text at a given `index`.
